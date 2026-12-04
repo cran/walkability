@@ -8,7 +8,8 @@ walk_compute_circuity(
   network,
   sample_size = 500,
   time_min = 10,
-  cutoff_s = NULL
+  cutoff_s = NULL,
+  seed = NULL
 )
 }
 \arguments{
@@ -20,6 +21,8 @@ walk_compute_circuity(
 
 \item{cutoff_s}{Optional walking time budget in seconds (default is \code{NULL}).
 If provided, it overrides \code{time_min}.}
+
+\item{seed}{Optional integer random seed for reproducible junction sampling.}
 }
 \value{
 A \code{tibble} with node IDs and calculated detour ratios.
@@ -28,4 +31,10 @@ A \code{tibble} with node IDs and calculated detour ratios.
 Evaluates path directness by comparing network shortest-path distances against
 Euclidean straight-line distances. High circuity signifies indirect, circuitous
 street patterns and cul-de-sacs.
+}
+\examples{
+data(streets_cusco)
+net <- walk_build_network(streets_cusco, verbose = FALSE)
+circ <- walk_compute_circuity(net, sample_size = 25, time_min = 5, seed = 42)
+head(circ)
 }

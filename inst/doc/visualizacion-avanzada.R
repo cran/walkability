@@ -1,4 +1,5 @@
 ## ----include = FALSE----------------------------------------------------------
+has_patchwork <- requireNamespace("patchwork", quietly = TRUE)
 knitr::opts_chunk$set(
   collapse = TRUE,
   comment = "#>",
@@ -6,13 +7,16 @@ knitr::opts_chunk$set(
   fig.height = 5,
   fig.align = "center",
   warning = FALSE,
-  message = FALSE
+  message = FALSE,
+  eval = has_patchwork
 )
 
 ## ----setup--------------------------------------------------------------------
 library(walkability)
 library(ggplot2)
-library(patchwork)
+if (requireNamespace("patchwork", quietly = TRUE)) {
+  library(patchwork)
+}
 library(sf)
 
 # Cargar la red modelo del Centro Histórico de Cusco

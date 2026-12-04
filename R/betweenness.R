@@ -34,6 +34,9 @@
 #' @param weights Character string naming the edge attribute used for path lengths. Default is \code{"length_m"}.
 #' @param directed Logical. If \code{TRUE}, considers directed edges; default is \code{FALSE} (bidirectional pedestrian walkability).
 #' @param normalized Logical. If \code{TRUE}, adds a normalized score (0 to 100) and percentile rank. Default is \code{TRUE}.
+#' @param origin_weights Optional numeric vector of origin weights (e.g. population) of length \code{nrow(network$nodes)}. Defaults to \code{1.0} per node.
+#' @param dest_weights Optional numeric vector of destination weights (e.g. POI capacity) of length \code{nrow(network$nodes)}. Defaults to \code{1.0} per node.
+#' @param n_threads Number of parallel Rayon threads to use (integer >= 1, default \code{2L}).
 #'
 #' @return A \code{walk_betweenness} S3 object containing:
 #'   \item{edges}{\code{sf} LINESTRING data frame with columns \code{betweenness}, \code{betweenness_norm}, \code{betweenness_pctl}, and \code{bottleneck_class}.}
@@ -45,31 +48,31 @@
 #' @export
 #'
 #' @examples
-#' if (requireNamespace("igraph", quietly = TRUE)) {
-#'   data(streets_cusco)
-#'   net <- walk_build_network(streets_cusco, verbose = FALSE)
-#'   bw <- walk_betweenness(net)
-#'   print(bw)
-#' }
+#' data(streets_cusco)
+#' net <- walk_build_network(streets_cusco, verbose = FALSE)
+#' bw <- walk_betweenness(net)
+#' print(bw)
 walk_betweenness <- function(network,
                              snap_tolerance_m = 0.0,
                              radius_m = NULL,
                              weights = "length_m",
                              directed = FALSE,
-                             normalized = TRUE) {
+                             normalized = TRUE,
+                             origin_weights = NULL,
+                             dest_weights = NULL,
+                             n_threads = 2L) {
   if (!inherits(network, "walk_network")) {
     cli::cli_abort("{.arg network} must be a {.cls walk_network} object.")
   }
-  if (!requireNamespace("igraph", quietly = TRUE)) {
-    cli::cli_abort("The {.pkg igraph} package is required to compute betweenness centrality. Install with {.code install.packages('igraph')}.")
+  if (!is.numeric(n_threads) || length(n_threads) != 1L || is.na(n_threads) || n_threads < 1L) {
+    cli::cli_abort("{.arg n_threads} must be a single integer >= 1.")
   }
 
   net_work <- network
   # Optional network tolerance / repair radius
   if (!is.null(snap_tolerance_m) && is.numeric(snap_tolerance_m) && snap_tolerance_m > 0) {
-    snapped_lines <- sf::st_snap(network$edges, network$edges, tolerance = snap_tolerance_m)
     net_work <- walk_build_network(
-      data = snapped_lines,
+      data = network$edges,
       walk_speed_kmh = network$walk_speed_kmh,
       repair = TRUE,
       snap_tolerance_m = snap_tolerance_m,
@@ -80,6 +83,7 @@ walk_betweenness <- function(network,
 
   edges_sf <- net_work$edges
   n_edges <- nrow(edges_sf)
+  n_nodes <- nrow(net_work$nodes)
   if (n_edges == 0) {
     cli::cli_abort("The network contains no edges.")
   }
@@ -89,38 +93,43 @@ walk_betweenness <- function(network,
     edges_sf$edge_id <- seq_len(n_edges)
   }
 
-  # Build igraph data frame using row_id 1..n_edges
   wt_col <- if (!is.null(weights) && weights %in% names(edges_sf)) edges_sf[[weights]] else edges_sf$length_m
   wt_col <- as.numeric(wt_col)
-  wt_col[is.na(wt_col) | wt_col <= 0] <- 1.0
-
-  df_graph <- data.frame(
-    from = as.character(edges_sf$from_node),
-    to = as.character(edges_sf$to_node),
-    row_id = seq_len(n_edges),
-    weight = wt_col,
-    stringsAsFactors = FALSE
-  )
-
-  g <- igraph::graph_from_data_frame(df_graph, directed = directed)
+  wt_col[!is.finite(wt_col) | wt_col <= 0] <- 1.0
 
   cutoff_val <- if (!is.null(radius_m) && is.numeric(radius_m) && is.finite(radius_m) && radius_m > 0) {
     as.numeric(radius_m)
   } else {
-    -1
+    -1.0
   }
 
-  raw_eb <- igraph::edge_betweenness(
-    graph = g,
-    e = igraph::E(g),
-    directed = directed,
-    weights = igraph::E(g)$weight,
-    cutoff = cutoff_val
-  )
+  orig_w <- if (!is.null(origin_weights) && length(origin_weights) == n_nodes) {
+    w <- as.numeric(origin_weights)
+    w[!is.finite(w) | w < 0] <- 0.0
+    w
+  } else {
+    rep(1.0, n_nodes)
+  }
 
-  # Match back to original edge order via row_id
-  eb_vec <- numeric(n_edges)
-  eb_vec[igraph::E(g)$row_id] <- raw_eb
+  dest_w <- if (!is.null(dest_weights) && length(dest_weights) == n_nodes) {
+    w <- as.numeric(dest_weights)
+    w[!is.finite(w) | w < 0] <- 0.0
+    w
+  } else {
+    rep(1.0, n_nodes)
+  }
+
+  eb_vec <- rust_edge_betweenness(
+    n_nodes = as.integer(n_nodes),
+    u = as.integer(edges_sf$from_node),
+    v = as.integer(edges_sf$to_node),
+    wt = as.numeric(wt_col),
+    directed = isTRUE(directed),
+    cutoff = as.numeric(cutoff_val),
+    origin_weights = as.numeric(orig_w),
+    dest_weights = as.numeric(dest_w),
+    num_threads = as.integer(n_threads)
+  )
 
   max_eb <- max(eb_vec, na.rm = TRUE)
   eb_norm <- if (max_eb > 0) (eb_vec / max_eb) * 100 else rep(0, n_edges)
@@ -128,10 +137,10 @@ walk_betweenness <- function(network,
 
   # Classification of bottlenecks
   bottleneck_class <- character(n_edges)
-  bottleneck_class[eb_pctl >= 90] <- "Cr\u00edtico (Top 10%)"
-  bottleneck_class[eb_pctl >= 75 & eb_pctl < 90] <- "Alto (Top 25%)"
-  bottleneck_class[eb_pctl >= 50 & eb_pctl < 75] <- "Medio (Conector)"
-  bottleneck_class[eb_pctl < 50] <- "Bajo / Capilar"
+  bottleneck_class[eb_pctl >= 90] <- "Critical (Top 10%)"
+  bottleneck_class[eb_pctl >= 75 & eb_pctl < 90] <- "High (Top 25%)"
+  bottleneck_class[eb_pctl >= 50 & eb_pctl < 75] <- "Medium (Connector)"
+  bottleneck_class[eb_pctl < 50] <- "Low / Local"
 
   # Assign hex colors
   color_hex <- character(n_edges)
@@ -152,13 +161,13 @@ walk_betweenness <- function(network,
   top_edges <- edges_sf[order_idx[seq_len(top_n)], ]
   top_df <- data.frame(
     `# ID` = top_edges$edge_id,
-    Nombre = if ("name" %in% names(top_edges)) ifelse(is.na(top_edges$name) | top_edges$name == "", "(Sin nombre)", top_edges$name) else paste0("Tramo #", top_edges$edge_id),
-    Tipo = if ("highway" %in% names(top_edges)) ifelse(is.na(top_edges$highway), "v\u00eda", top_edges$highway) else "v\u00eda",
-    `Longitud (m)` = round(top_edges$length_m, 1),
-    Intermediacion = round(top_edges$betweenness, 1),
+    Name = if ("name" %in% names(top_edges)) ifelse(is.na(top_edges$name) | top_edges$name == "", "(Unnamed)", top_edges$name) else paste0("Segment #", top_edges$edge_id),
+    Type = if ("highway" %in% names(top_edges)) ifelse(is.na(top_edges$highway), "street", top_edges$highway) else "street",
+    `Length (m)` = round(top_edges$length_m, 1),
+    Betweenness = round(top_edges$betweenness, 1),
     `Norm (0-100)` = top_edges$betweenness_norm,
-    Percentil = paste0(top_edges$betweenness_pctl, "%"),
-    Clasificacion = top_edges$bottleneck_class,
+    Percentile = paste0(top_edges$betweenness_pctl, "%"),
+    Classification = top_edges$bottleneck_class,
     check.names = FALSE,
     stringsAsFactors = FALSE
   )
@@ -193,12 +202,12 @@ walk_betweenness <- function(network,
 #' @return The `walk_betweenness` object `x`, invisibly, after printing its summary.
 #' @export
 print.walk_betweenness <- function(x, ...) {
-  cli::cli_h1("Walkability: Centralidad de Intermediaci\u00f3n (Edge Betweenness)")
-  cli::cli_alert_info("Tramos evaluados: {x$summary$total_edges} | Radio: {x$summary$radius_m} | Snap: {x$summary$snap_tolerance_m}m")
-  cli::cli_alert_info("Intermediaci\u00f3n m\u00e1xima: {round(x$summary$max_betweenness, 1)} | Media: {round(x$summary$mean_betweenness, 1)}")
-  cli::cli_h2("Top Cuellos de Botella Estructurales:")
+  cli::cli_h1("Walkability: Edge Betweenness Centrality")
+  cli::cli_alert_info("Evaluated segments: {x$summary$total_edges} | Radius: {x$summary$radius_m} | Snap: {x$summary$snap_tolerance_m}m")
+  cli::cli_alert_info("Max betweenness: {round(x$summary$max_betweenness, 1)} | Mean: {round(x$summary$mean_betweenness, 1)}")
+  cli::cli_h2("Top Structural Bottlenecks:")
   print(utils::head(x$top_bottlenecks, 5), row.names = FALSE)
-  cli::cli_alert_warning("Nota: Mide centralidad de ruteo potencial en la red. No es aforo ni predicci\u00f3n de congesti\u00f3n.")
+  cli::cli_alert_warning("Note: Measures structural shortest-path centrality, not observed traffic volume or congestion.")
   invisible(x)
 }
 
@@ -216,7 +225,7 @@ plot.walk_betweenness <- function(x, ...) {
   p <- ggplot2::ggplot(x$edges) +
     ggplot2::geom_sf(ggplot2::aes(color = .data$betweenness_norm, linewidth = .data$betweenness_norm), alpha = 0.85) +
     ggplot2::scale_color_gradientn(
-      name = "Intermediaci\u00f3n\n(0 - 100)",
+      name = "Betweenness\n(0 - 100)",
       colors = c("#457B9D", "#FCBF49", "#F77F00", "#D90429")
     ) +
     ggplot2::scale_linewidth_continuous(
@@ -225,8 +234,8 @@ plot.walk_betweenness <- function(x, ...) {
     ) +
     theme_walkability() +
     ggplot2::labs(
-      title = "Centralidad de Intermediaci\u00f3n de la Red Peatonal",
-      subtitle = "Tramos rojos se\u00f1alan puentes o cuellos de botella estructurales cr\u00edticos"
+      title = "Pedestrian Network Edge Betweenness Centrality",
+      subtitle = "Red segments highlight critical structural bridges and bottlenecks"
     )
 
   p
@@ -249,12 +258,10 @@ plot.walk_betweenness <- function(x, ...) {
 #' @export
 #'
 #' @examples
-#' if (requireNamespace("igraph", quietly = TRUE)) {
-#'   data(streets_cusco)
-#'   net <- walk_build_network(streets_cusco, verbose = FALSE)
-#'   sim <- walk_scenario_betweenness(net, closed_edges = c(5, 10))
-#'   print(sim)
-#' }
+#' data(streets_cusco)
+#' net <- walk_build_network(streets_cusco, verbose = FALSE)
+#' sim <- walk_scenario_betweenness(net, closed_edges = c(5, 10), verbose = FALSE)
+#' print(sim)
 walk_scenario_betweenness <- function(network,
                                       closed_edges = NULL,
                                       snap_tolerance_m = 0.0,
@@ -271,7 +278,7 @@ walk_scenario_betweenness <- function(network,
 
   # 1. Compute baseline betweenness
   if (verbose) {
-    cli::cli_alert_info("Calculando intermediaci\u00f3n de red base...")
+    cli::cli_alert_info("Computing baseline network betweenness...")
   }
   base_bw <- walk_betweenness(
     network = network,
@@ -302,13 +309,13 @@ walk_scenario_betweenness <- function(network,
 
   # 2. Simulate closure
   if (verbose) {
-    cli::cli_alert_info("Simulando cierre de {length(sel)} tramos y reconstruyendo topolog\u00eda...")
+    cli::cli_alert_info("Simulating closure of {length(sel)} segments and rebuilding topology...")
   }
-  mod_net <- walk_scenario_close(network, edge_indices = sel, name = "Simulacion_Cierres")
+  mod_net <- walk_scenario_close(network, edge_indices = sel, name = "Scenario_Closures")
 
   # 3. Compute scenario betweenness on remaining network
   if (verbose) {
-    cli::cli_alert_info("Recalculando intermediaci\u00f3n post-cierre...")
+    cli::cli_alert_info("Recomputing post-closure betweenness...")
   }
   sim_bw <- walk_betweenness(
     network = mod_net,
@@ -336,7 +343,7 @@ walk_scenario_betweenness <- function(network,
   bw_sim_norm[has_match] <- sim_norm_map[ids_char[has_match]]
   bw_sim_pctl[has_match] <- sim_pctl_map[ids_char[has_match]]
 
-  is_closed <- res_edges$edge_id %in% sel
+  is_closed <- seq_len(n_orig) %in% sel
   bw_sim_vec[is_closed] <- 0
   bw_sim_norm[is_closed] <- 0
   bw_sim_pctl[is_closed] <- 0
@@ -345,10 +352,10 @@ walk_scenario_betweenness <- function(network,
 
   # Status labels
   status_vec <- character(n_orig)
-  status_vec[is_closed] <- "Clausurado / Peatonalizado"
-  status_vec[!is_closed & delta_bw > 0.01] <- "Aumento de intermediaci\u00f3n (Desv\u00edo)"
-  status_vec[!is_closed & delta_bw < -0.01] <- "Reducci\u00f3n de intermediaci\u00f3n"
-  status_vec[!is_closed & abs(delta_bw) <= 0.01] <- "Sin cambio"
+  status_vec[is_closed] <- "Closed / Pedestrianized"
+  status_vec[!is_closed & delta_bw > 0.01] <- "Increased betweenness (Diversion)"
+  status_vec[!is_closed & delta_bw < -0.01] <- "Decreased betweenness"
+  status_vec[!is_closed & abs(delta_bw) <= 0.01] <- "Unchanged"
 
   # Colors for simulation view
   color_sim <- character(n_orig)
@@ -402,13 +409,13 @@ walk_scenario_betweenness <- function(network,
     td <- open_edges[top_diverted_idx[seq_len(top_k)], ]
     td_df <- data.frame(
       `# ID` = td$edge_id,
-      Nombre = if ("name" %in% names(td)) ifelse(is.na(td$name) | td$name == "", "(Sin nombre)", td$name) else paste0("Tramo #", td$edge_id),
-      Tipo = if ("highway" %in% names(td)) ifelse(is.na(td$highway), "v\u00eda", td$highway) else "v\u00eda",
-      `Longitud (m)` = round(td$length_m, 1),
-      `Intermed. Base` = td$betweenness_base,
-      `Intermed. Post-Cierre` = td$betweenness_sim,
-      `Incremento (Delta)` = td$delta_betweenness,
-      `Norm Post-Cierre` = td$betweenness_sim_norm,
+      Name = if ("name" %in% names(td)) ifelse(is.na(td$name) | td$name == "", "(Unnamed)", td$name) else paste0("Segment #", td$edge_id),
+      Type = if ("highway" %in% names(td)) ifelse(is.na(td$highway), "street", td$highway) else "street",
+      `Length (m)` = round(td$length_m, 1),
+      `Base Betweenness` = td$betweenness_base,
+      `Post-Closure Betweenness` = td$betweenness_sim,
+      `Increase (Delta)` = td$delta_betweenness,
+      `Post-Closure Norm` = td$betweenness_sim_norm,
       check.names = FALSE,
       stringsAsFactors = FALSE
     )
@@ -420,7 +427,7 @@ walk_scenario_betweenness <- function(network,
     n_closed = length(sel),
     length_closed_m = sum(edges_orig$length_m[sel], na.rm = TRUE),
     max_delta = if (nrow(open_edges) > 0) max(open_edges$delta_betweenness, na.rm = TRUE) else 0,
-    top_diverted_edge = if (nrow(td_df) > 0) td_df$Nombre[1] else "(Ninguno)",
+    top_diverted_edge = if (nrow(td_df) > 0) td_df$Name[1] else "(None)",
     base_mean = base_bw$summary$mean_betweenness,
     sim_mean = sim_bw$summary$mean_betweenness
   )
@@ -447,10 +454,10 @@ walk_scenario_betweenness <- function(network,
 #' @return The `walk_scenario_betweenness` object `x`, invisibly, after printing its summary.
 #' @export
 print.walk_scenario_betweenness <- function(x, ...) {
-  cli::cli_h1("Walkability: Simulaci\u00f3n de Cierres e Intermediaci\u00f3n")
-  cli::cli_alert_info("Tramos cerrados: {x$summary$n_closed} ({round(x$summary$length_closed_m, 1)} m suprimidos)")
-  cli::cli_alert_info("M\u00e1ximo incremento de intermediaci\u00f3n (\u0394): {round(x$summary$max_delta, 1)}")
-  cli::cli_h2("V\u00edas con Mayor Intermediaci\u00f3n / Desv\u00edo Producto del Cierre:")
+  cli::cli_h1("Walkability: Closure Simulation & Betweenness Redistribution")
+  cli::cli_alert_info("Closed segments: {x$summary$n_closed} ({round(x$summary$length_closed_m, 1)} m removed)")
+  cli::cli_alert_info("Maximum betweenness increase (\u0394): {round(x$summary$max_delta, 1)}")
+  cli::cli_h2("Top Diverted Streets Post-Closure:")
   print(utils::head(x$top_diverted, 5), row.names = FALSE)
   invisible(x)
 }

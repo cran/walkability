@@ -278,35 +278,51 @@ f_v)\]</span></p>
 fusionar tramos de calle no altera el valor total medido.</p>
 <hr />
 </div>
-<div id="modelo-de-velocidad-peatonal" class="section level2">
-<h2>3. Modelo de Velocidad Peatonal</h2>
-<p>El paquete utiliza una velocidad constante de diseño peatonal: <span class="math display">\[v_{\text{walk}} = 4.5\text{ km/h} \quad (\approx
-1.25\text{ m/s})\]</span></p>
-<p>El tiempo de recorrido de cada segmento en segundos se calcula como:
+<div id="modelo-de-velocidad-peatonal-y-pendiente" class="section level2">
+<h2>3. Modelo de Velocidad Peatonal y Pendiente</h2>
+<p>Por defecto, <code>walk_build_network()</code> utiliza una velocidad
+de diseño peatonal configurable (<code>walk_speed_kmh = 4.5</code>,
+equivalente a <span class="math inline">\(1.25\text{ m/s}\)</span>):
 <span class="math display">\[\text{travel\_time\_s} =
-\frac{\text{length\_m}}{1.25}\]</span></p>
-<p>Un presupuesto de 10 minutos (600 segundos) equivale a una distancia
-máxima teórica de <strong>~750 metros</strong> a lo largo de la red.</p>
+\frac{\text{length\_m}}{v_{\text{walk}} / 3.6}\]</span></p>
+<p>Un presupuesto de 10 minutos (<span class="math inline">\(600\text{
+s}\)</span>) a <span class="math inline">\(4.5\text{ km/h}\)</span>
+equivale a un radio máximo en red de <strong>~750 metros</strong>.
+Además, cuando se dispone de un modelo digital de elevación
+(<code>elevation</code>, <code>SpatRaster</code> de <code>terra</code>)
+o geometrías tridimensionales (<code>LINESTRING Z</code>), se pueden
+activar funciones de velocidad dirigidas por pendiente
+(<code>speed_fun = &quot;tobler&quot;</code> o <code>&quot;higgins&quot;</code>), generando
+tiempos asimétricos de subida y bajada, así como un factor reductor en
+escaleras (<code>steps_factor = 0.5</code>).</p>
 <hr />
 </div>
 <div id="implementación-del-motor-en-rust" class="section level2">
 <h2>4. Implementación del Motor en Rust</h2>
 <p>El algoritmo de Dijkstra se ejecuta en paralelo en
-<strong>Rust</strong> (usando <code>rayon</code> y la estructura
+<strong>Rust</strong> (usando <code>rayon</code> y estructuras
 <code>CSR</code> - <em>Compressed Sparse Row</em>):</p>
 <ol style="list-style-type: decimal">
 <li><strong>Reutilización de memoria local:</strong> Cada hilo de
-ejecución posee arrays de trabajo preasignados
-(<code>scratch memory</code>). Las búsquedas toman tiempo proporcional
+ejecución posee arreglos de trabajo preasignados
+(<code>DijkstraScratch</code>). Las búsquedas toman tiempo proporcional
 al subgrafo alcanzado <span class="math inline">\(O(k \log k)\)</span>
 con <span class="math inline">\(k \ll N\)</span>, evitando reasignar
-vectores gigantes en cada nodo.</li>
-<li><strong>Colapso de aristas paralelas:</strong> Se conservan las
-aristas de menor tiempo entre cada par de nodos y se eliminan los
-auto-bucles (<em>self-loops</em>).</li>
-<li><strong>Componente gigante:</strong> Se utiliza un algoritmo
-<em>Union-Find</em> para aislar la componente conexa principal de
-fragmentos huérfanos.</li>
+vectores globales en cada nodo.</li>
+<li><strong>Doble representación CSR (ruteo vs. alcance):</strong> Para
+ruteo óptimo (<code>rust_build_csr</code>) se conserva el arco de menor
+tiempo entre cada par de nodos; para longitud alcanzable
+(<code>rust_build_csr_multigraph</code>) se preservan aristas paralelas
+y auto-bucles (<em>self-loops</em>), evitando subestimar la longitud
+física en calzadas dobles o pasajes en bucle, y
+<code>rust_build_directed_csr</code> soporta grafos dirigidos por
+pendiente.</li>
+<li><strong>Componente gigante y protección de desniveles:</strong> Se
+utiliza <em>Union-Find</em> para aislar la componente conexa principal,
+se dividen automáticamente nodos interiores compartidos
+(<code>split_shared_nodes = TRUE</code>) y se respetan etiquetas
+<code>bridge</code>, <code>tunnel</code> y <code>layer</code> durante la
+planarización.</li>
 </ol>
 <hr />
 </div>

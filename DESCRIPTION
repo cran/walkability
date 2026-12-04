@@ -1,6 +1,6 @@
 Package: walkability
 Title: Urban Walkability and Active Transit Network Analysis
-Version: 0.1.0
+Version: 0.2.0
 Authors@R: 
          person("Paul E.", "Santos Andrade", , 
                 "paulefrens@gmail.com", role = c("aut", "cre", "cph"),
@@ -26,16 +26,16 @@ SystemRequirements: Cargo (Rust's package manager) (>= 1.80), rustc (>=
         1.80)
 Depends: R (>= 4.2.0)
 Imports: cli, ggplot2, rlang, sf, tibble
-Suggests: arrow, bslib, dplyr, igraph, knitr, mapgl, osmdata,
-        patchwork, rmarkdown, scales, sfnetworks, shiny, testthat (>=
+Suggests: arrow, bslib, dplyr, knitr, mapgl, osmdata, patchwork,
+        rmarkdown, scales, sfnetworks, shiny, terra, testthat (>=
         3.0.0), tidygraph
 VignetteBuilder: knitr
 Config/rextendr/version: 0.5.0
 Config/roxygen2/version: 8.1.1
 NeedsCompilation: yes
-Packaged: 2026-10-24 14:46:21 UTC; PC
+Packaged: 2026-12-04 03:11:45 UTC; PC
 Author: Paul E. Santos Andrade [aut, cre, cph] (ORCID:
     <https://orcid.org/0000-0002-6635-0375>)
 Maintainer: Paul E. Santos Andrade <paulefrens@gmail.com>
 Repository: CRAN
-Date/Publication: 2026-11-17 11:50:02 UTC
+Date/Publication: 2026-12-04 03:50:02 UTC

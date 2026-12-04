@@ -81,6 +81,25 @@ head(sf::st_drop_geometry(acc$nodes)[, c("node_id", head(cols_acc, 4))])
 plot(acc)
 
 ## -----------------------------------------------------------------------------
+# Índice compuesto de caminabilidad (0 - 100)
+puntaje <- walk_score(
+  network = net,
+  pois = pois_muestra,
+  category_col = "tipo",
+  time_min = 10.0,
+  decay = "exponential",
+  verbose = FALSE
+)
+print(puntaje)
+
+# Agregación barrial en malla hexagonal de 250 m y detección de efecto borde
+malla_hex <- walk_aggregate_grid(puntaje, cellsize_m = 250, hex = TRUE)
+plot(malla_hex)
+
+net_borde <- walk_flag_edge_effect(net, margin_m = 200)
+table(net_borde$nodes$edge_effect)
+
+## -----------------------------------------------------------------------------
 # Simular el cierre de dos tramos viales (por ejemplo, para paseo peatonal o mantenimiento)
 aristas_cierre <- c(5, 12)
 net_proyecto <- walk_scenario_close(
